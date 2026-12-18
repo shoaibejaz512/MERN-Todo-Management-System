@@ -33,6 +33,8 @@ export const userActivityKey = (userId, page, limit, type) =>
   `limit:${limit}:` +
   `type:${type}`;
 
+export const userSessionKey = (userId) => `user:session:${userId}`;
+
 export const userNotificationKey = (userId, page, limit) =>
   `user:notifications:${userId}:${page}:${limit}`;
 

@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { registry,getMetrics } from "../config/metrics.js";
+import { registry, getMetrics } from "../config/matrics.js";
 
 const router = Router();
 

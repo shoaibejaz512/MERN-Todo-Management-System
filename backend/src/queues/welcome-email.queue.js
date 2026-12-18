@@ -1,4 +1,5 @@
 import {Queue} from "bullmq"
+import IORedis from "ioredis"
 
 export const WELCOME_QUEUE_NAME = "welcome_email_user";
 

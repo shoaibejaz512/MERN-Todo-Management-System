@@ -1,7 +1,7 @@
 // middleware/accountDeletionReAuthentication.js
-const bcrypt = require("bcrypt");
-const User = require("../models/User");
-const ApiResponse = require("../utils/ApiResponse");
+import  bcrypt from  "bcryptjs";
+import {User} from "../../models/user.model.js";
+import ApiResponse from "../../utils/apiResponseHandler.js";
 
 export const accountDeletionReAuthentication = async (req, res, next) => {
   try {

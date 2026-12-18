@@ -1,4 +1,4 @@
-import { httpRequests, httpDuration } from "../config/metrics.js";
+import { httpRequests, httpDuration } from "../config/matrics.js";
 
 export function metricsMiddleware(req, res, next) {
   // Metrics scrape ko application request count mein include na karo.

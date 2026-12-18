@@ -1,7 +1,7 @@
 import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
 
-import Session from "../../models/session.model.js";
+import Session from "../../models/user.session.model.js";
 import ApiResponse from "../../utils/apiResponseHandler.js";
 
 export const verifyJWT = async (req, res, next) => {

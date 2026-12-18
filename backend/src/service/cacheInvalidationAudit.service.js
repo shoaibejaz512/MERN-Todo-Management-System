@@ -1,4 +1,4 @@
-import { redisClient } from "../config/redis.js";
+import  redisClient from "../config/redis.config.js";
 import CacheInvalidationAudit from "../models/cacheInvalidationAudit.model.js";
 
 export const invalidateCacheWithAudit = async ({

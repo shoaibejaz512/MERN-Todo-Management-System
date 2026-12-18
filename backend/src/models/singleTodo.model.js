@@ -114,7 +114,7 @@ const todoSchema = new mongoose.Schema(
 
 
 // Indexes
-SingleTodo.index({
+todoSchema.index({
   createdBy: 1,
   isDeleted: 1,
   isArchived: 1,

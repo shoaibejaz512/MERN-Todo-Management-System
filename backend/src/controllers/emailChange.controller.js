@@ -3,11 +3,11 @@ import bcrypt from "bcryptjs";
 import mongoose from "mongoose";
 
 import { User } from "../models/user.model.js";
-import { Session } from "../models/session.model.js";
+import Session  from "../models/user.session.model.js";
 import { Notification } from "../models/notification.model.js";
-import { redisClient } from "../config/redis.config.js";
+import  redisClient  from "../config/redis.config.js";
 import transporter from "../config/nodemailer.config.js";
-import ApiResponse from "../utils/ApiResponse.js";
+import ApiResponse from "../utils/apiResponseHandler.js";
 
 // ----------------------------------------------------
 // Configuration

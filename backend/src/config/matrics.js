@@ -32,5 +32,3 @@ export const getMetrics = async () => {
     metrics: await registry.metrics(),
   };
 };
-
-export { registry };

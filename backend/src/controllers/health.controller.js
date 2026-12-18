@@ -3,7 +3,7 @@ import mongoose from "mongoose";
 // IMPORTANT:
 // Apne existing Redis client ka actual import path aur export
 // yahan use karo. Neeche redisClient ek placeholder hai.
-import { redisClient } from "../config/redis.js";
+import redisClient from "../config/redis.config.js";
 
 export function livenessCheck(req, res) {
   // Agar event loop blocked hai, request waqt par process nahi hogi.

@@ -9,19 +9,12 @@ import ApiResponse from "../utils/apiResponseHandler.js";
 import bcrypt from "bcryptjs";
 import { User } from "../models/user.model.js";
 import { signAccessToken, signRefreshToken } from "../utils/generateTokens.js";
-import { setAuthCookies } from "../utils/setAuthCookies.js";
+import { setAuthCookies, clearAuthCookies } from "../utils/setAuthCookies.js";
 import { uploadToCloudinary } from "../utils/fileupload.js";
 import jwt from "jsonwebtoken";
-import { clearAuthCookies } from "../utils/clearAuthCookies.js";
 import Session from "../models/user.session.model.js";
 import SecurityEvent from "../models/securityEvent.model.js";
-import { clearLoginAttemptState } from "../middlewares/loginBruteForce.js";
-import {
-  signAccessToken,
-  signRefreshToken,
-  verifyRefreshToken,
-  hashRefreshToken,
-} from "../utils/token.utils.js";
+import { clearLoginAttemptState } from "../middlewears/protectLoginBruteForce.js";
 import { REFRESH_TOKEN_TTL_MS } from "../constants.js";
 import {
   getCache,
@@ -36,17 +29,16 @@ import {
   userKey,
   userNotificationKey,
   userNotificationVersionKey,
+  userSessionKey,
   usersKey,
   userStatsKey,
 } from "../utils/chacheKeys.js";
 import { deleteFromCloudinary } from "../service/cloudinary.service.js";
 import mongoose from "mongoose";
 import crypto from "crypto";
-import { clearLoginAttemptState } from "../middlewares/protectLoginBruteForce.js";
 
-import { invalidateCacheWithAudit } from "../services/cacheInvalidationAudit.service.js";
+import { invalidateCacheWithAudit } from "../service/cacheInvalidationAudit.service.js";
 
-import { userKey } from "../utils/cacheKeys.js";
 import logger from "../loggers/index.js";
 import { escapeRegex } from "../utils/escaperegex.js";
 
@@ -55,6 +47,9 @@ import {
   deleteCacheIfValueMatches,
 } from "../service/redis/redis.service.js";
 import { welcome_email_queue } from "../queues/welcome-email.queue.js";
+import { invalidateCacheSafely } from "../utils/cacheInvalidation.js";
+import { revokeUserSessions } from "../services/sessionRevocation.service.js";
+import UserActivity from "../models/userActivity.model.js";
 
 const registerUser = async (req, res) => {
   //get all the values
@@ -101,6 +96,75 @@ const registerUser = async (req, res) => {
       expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
     });
     await user.save();
+
+    // ============================================
+    // CREATE USER REGISTRATION HISTORY
+    // ============================================
+
+    try {
+      await UserActivity.create({
+        // Whose history?
+        userId: user._id,
+
+        // Who performed the action?
+        actorUserId: user._id,
+
+        // No target user during registration
+        targetUserId: null,
+
+        // Activity classification
+        category: "ACCOUNT",
+        event: "ACCOUNT_CREATED",
+
+        // Frontend-friendly description
+        description: "Your FlowDo account was successfully created.",
+
+        // Registration succeeded
+        status: "SUCCESS",
+
+        // Related entity
+        entity: {
+          type: "USER",
+          id: user._id,
+        },
+
+        // Safe additional information
+        metadata: {
+          registrationMethod: "EMAIL_PASSWORD",
+          accountType: "PERSONAL",
+        },
+
+        // Request tracking
+        requestId: req.id || null,
+
+        // No separate Session model ID supplied here
+        sessionId: null,
+
+        // Action originated from API
+        source: "API",
+
+        // Only this user can see this history
+        visibility: "PRIVATE",
+
+        // Prevent duplicate records
+        idempotencyKey: `account-created:${user._id}`,
+      });
+    } catch (historyError) {
+      // History failure must not make a successful registration
+      // appear unsuccessful to the client.
+      console.error(
+        "Failed to create account registration history:",
+        historyError.message
+      );
+    }
+
+    await invalidateCacheSafely({
+      keys: [usersKey(1, 10, "")],
+      event: "USER_REGISTERED",
+      entityType: "USER",
+      entityId: user._id,
+      actorId: user._id,
+    });
 
     //set tokens to cookie
     setAuthCookies(res, access_token, refres_token);
@@ -283,6 +347,64 @@ const loginUser = async (req, res) => {
         ],
         { session: mongoSession }
       );
+
+      await UserActivity.create(
+        [
+          {
+            // Whose activity timeline?
+            userId: user._id,
+
+            // Who performed the action?
+            actorUserId: user._id,
+
+            // Activity classification
+            category: "AUTHENTICATION",
+            event: "LOGIN_SUCCESS",
+
+            // Human-readable description
+            description: "You successfully logged in to your account.",
+
+            // Operation status
+            status: "SUCCESS",
+
+            // User identity at the time of login
+            actorSnapshot: {
+              userId: user._id,
+              name: loggedInUser.name,
+              profileImage: loggedInUser.profileImage || null,
+            },
+
+            // Related resource
+            entity: {
+              type: "SESSION",
+              id: sessionId,
+            },
+
+            // Additional safe information
+            metadata: {
+              authenticationMethod: "PASSWORD",
+              device: "Unknown Device",
+              browser: "Unknown Browser",
+              os: "Unknown OS",
+            },
+
+            // Request correlation
+            requestId: req.id || null,
+
+            // Associated session
+            sessionId,
+
+            source: "API",
+            visibility: "PRIVATE",
+
+            // Prevent duplicate records for this login operation
+            idempotencyKey: `login:${sessionId.toString()}`,
+
+            occurredAt: now,
+          },
+        ],
+        { session: mongoSession }
+      );
     });
 
     // 11. Clear brute-force tracking after successful authentication.
@@ -326,7 +448,13 @@ const logoutUser = async (req, res) => {
     path: "/",
   };
 
+  let mongoSession;
+
   try {
+    // ============================================
+    // 1. GET AUTHENTICATED USER AND SESSION
+    // ============================================
+
     const userId = req.user?.userId;
     const sessionId = req.user?.sessionId;
 
@@ -360,23 +488,138 @@ const logoutUser = async (req, res) => {
         );
     }
 
-    // Revoke only the authenticated user's current session.
-    await Session.updateOne(
-      {
-        _id: sessionId,
-        user: userId,
-        revokedAt: null,
-      },
-      {
-        $set: {
-          revokedAt: new Date(),
-        },
-      }
-    );
+    const now = new Date();
 
-    // Clear cookies only after the revocation operation succeeds.
+    // ============================================
+    // 2. START MONGODB TRANSACTION
+    // ============================================
+
+    mongoSession = await mongoose.startSession();
+
+    let sessionRevoked = false;
+
+    await mongoSession.withTransaction(async () => {
+      // ============================================
+      // 3. REVOKE CURRENT SESSION
+      // ============================================
+
+      const revokedSession = await Session.updateOne(
+        {
+          _id: sessionId,
+          user: userId,
+          revokedAt: null,
+        },
+        {
+          $set: {
+            revokedAt: now,
+          },
+        },
+        {
+          session: mongoSession,
+        }
+      );
+
+      // No active session was found.
+      // Avoid creating duplicate logout activities.
+      if (revokedSession.modifiedCount === 0) {
+        return;
+      }
+
+      sessionRevoked = true;
+
+      // ============================================
+      // 4. FETCH ACTOR SNAPSHOT
+      // ============================================
+
+      const user = await User.findById(userId)
+        .select("name profileImage")
+        .session(mongoSession)
+        .lean();
+
+      // ============================================
+      // 5. CREATE USER ACTIVITY
+      // ============================================
+
+      await UserActivity.create(
+        [
+          {
+            userId: userId,
+
+            actorUserId: userId,
+
+            category: "AUTHENTICATION",
+
+            event: "LOGOUT",
+
+            description: "You logged out of your account.",
+
+            status: "SUCCESS",
+
+            actorSnapshot: user
+              ? {
+                  userId: user._id,
+                  name: user.name,
+                  profileImage: user.profileImage || null,
+                }
+              : null,
+
+            entity: {
+              type: "SESSION",
+              id: sessionId,
+            },
+
+            metadata: {
+              reason: "USER_LOGOUT",
+              sessionRevoked: true,
+            },
+
+            requestId: req.id || null,
+
+            sessionId: sessionId,
+
+            source: "API",
+
+            visibility: "PRIVATE",
+
+            idempotencyKey: `logout:${sessionId}`,
+
+            occurredAt: now,
+          },
+        ],
+        {
+          session: mongoSession,
+        }
+      );
+    });
+
+    // ============================================
+    // 6. INVALIDATE SESSION CACHE
+    // ============================================
+
+    if (sessionRevoked) {
+      try {
+        await invalidateCacheSafely({
+          keys: [userSessionKey(userId)],
+          event: "USER_SESSION_REVOKED",
+          entityType: "SESSION",
+          entityId: sessionId,
+          actorId: userId,
+        });
+      } catch (cacheError) {
+        console.error("Logout cache invalidation failed.");
+      }
+    }
+
+    // ============================================
+    // 7. CLEAR AUTHENTICATION COOKIES
+    // ============================================
+
     res.clearCookie("accessToken", cookieOptions);
     res.clearCookie("refreshToken", cookieOptions);
+
+    // ============================================
+    // 8. SEND RESPONSE
+    // ============================================
 
     return res
       .status(200)
@@ -384,7 +627,7 @@ const logoutUser = async (req, res) => {
   } catch (error) {
     console.error("Logout failed:", error.message);
 
-    // Best-effort cookie cleanup; server-side revocation may have failed.
+    // Best-effort cookie cleanup.
     res.clearCookie("accessToken", cookieOptions);
     res.clearCookie("refreshToken", cookieOptions);
 
@@ -398,6 +641,10 @@ const logoutUser = async (req, res) => {
           false
         )
       );
+  } finally {
+    if (mongoSession) {
+      await mongoSession.endSession();
+    }
   }
 };
 
@@ -405,8 +652,78 @@ const sendPasswordResetOTP = async (req, res) => {
   const genericMessage =
     "If an account exists with this email, password reset instructions will be sent.";
 
+  let user = null;
+
+  // ============================================
+  // ACTIVITY LOGGER
+  // ============================================
+
+  const recordPasswordResetActivity = async (status) => {
+    try {
+      const requestId = req.id || crypto.randomUUID();
+
+      await UserActivity.create({
+        userId: user._id,
+
+        // Password reset is an unauthenticated action.
+        actorUserId: null,
+
+        // Account owner affected by this request.
+        targetUserId: user._id,
+
+        category: "SECURITY",
+
+        event: "PASSWORD_RESET_REQUESTED",
+
+        description:
+          status === "SUCCESS"
+            ? "Password reset OTP email was sent."
+            : "Password reset OTP email delivery failed.",
+
+        status,
+
+        targetSnapshot: {
+          userId: user._id,
+          name: user.name,
+          profileImage: user.profileImage || null,
+        },
+
+        entity: {
+          type: "USER",
+          id: user._id,
+        },
+
+        metadata: {
+          method: "EMAIL_OTP",
+          deliveryStatus: status === "SUCCESS" ? "SENT" : "FAILED",
+        },
+
+        requestId,
+
+        sessionId: null,
+
+        source: "API",
+
+        visibility: "PRIVATE",
+
+        idempotencyKey: `password-reset-request:${user._id}:${requestId}`,
+
+        occurredAt: new Date(),
+      });
+    } catch (activityError) {
+      // Activity failure must not break password reset.
+      console.error(
+        "Password reset activity logging failed:",
+        activityError.message
+      );
+    }
+  };
+
   try {
-    // 1. Validate and normalize email
+    // ============================================
+    // 1. VALIDATE AND NORMALIZE EMAIL
+    // ============================================
+
     const email = req.body?.email;
 
     if (typeof email !== "string" || !email.trim()) {
@@ -417,12 +734,18 @@ const sendPasswordResetOTP = async (req, res) => {
 
     const normalizedEmail = email.trim().toLowerCase();
 
-    // 2. Find user
-    const user = await User.findOne({
-      email: normalizedEmail,
-    }).select("_id name email");
+    // ============================================
+    // 2. FIND USER
+    // ============================================
 
-    // 3. Avoid exposing whether an account exists
+    user = await User.findOne({
+      email: normalizedEmail,
+    }).select("_id name email profileImage");
+
+    // ============================================
+    // 3. PREVENT EMAIL ENUMERATION
+    // ============================================
+
     if (!user) {
       return res
         .status(200)
@@ -430,10 +753,15 @@ const sendPasswordResetOTP = async (req, res) => {
     }
 
     const emailKey = user.email.toLowerCase();
+
     const otpKey = passwordResetOtpKey(emailKey);
+
     const cooldownKey = `password:cooldown:${emailKey}`;
 
-    // 4. Prevent repeated OTP requests (60-second cooldown)
+    // ============================================
+    // 4. PREVENT REPEATED OTP REQUESTS
+    // ============================================
+
     const cooldown = await setCache(cooldownKey, "1", {
       EX: 60,
       NX: true,
@@ -452,31 +780,56 @@ const sendPasswordResetOTP = async (req, res) => {
         );
     }
 
-    // 5. Generate cryptographically secure OTP
+    // ============================================
+    // 5. GENERATE SECURE OTP
+    // ============================================
+
     const passwordResetOTP = crypto.randomInt(100000, 1000000).toString();
 
-    // 6. Hash OTP
+    // ============================================
+    // 6. HASH OTP
+    // ============================================
+
     const hashedOTP = await bcrypt.hash(passwordResetOTP, 10);
 
-    // 7. Store OTP hash in Redis for 5 minutes
+    // ============================================
+    // 7. STORE OTP IN REDIS
+    // ============================================
+
     await setCache(otpKey, hashedOTP, {
       EX: 300,
     });
 
-    // 8. Send OTP email
+    // ============================================
+    // 8. SEND PASSWORD RESET EMAIL
+    // ============================================
+
     try {
       await sendPasswordResetOtp(user, passwordResetOTP);
     } catch (emailError) {
+      // Remove OTP if email delivery fails.
       await deleteCache(otpKey);
 
       console.error("Password reset email failed:", emailError.message);
+
+      // Record failed password reset request.
+      await recordPasswordResetActivity("FAILED");
 
       return res
         .status(200)
         .json(new ApiResponse(200, null, genericMessage, true));
     }
 
-    // 9. Send safe response
+    // ============================================
+    // 9. RECORD SUCCESSFUL ACTIVITY
+    // ============================================
+
+    await recordPasswordResetActivity("SUCCESS");
+
+    // ============================================
+    // 10. SAFE RESPONSE
+    // ============================================
+
     return res
       .status(200)
       .json(new ApiResponse(200, null, genericMessage, true));
@@ -495,6 +848,7 @@ const sendPasswordResetOTP = async (req, res) => {
       );
   }
 };
+
 const verifyPasswordResetOtp = async (req, res) => {
   const { email, otp } = req.body;
   try {
@@ -573,11 +927,12 @@ const verifyPasswordResetOtp = async (req, res) => {
       .json(new ApiResponse(500, null, error.message, false));
   }
 };
+
 const forgotPassword = async (req, res) => {
   const { resetToken, newPassword } = req.body;
 
   try {
-    // STEP 1
+    // STEP 1: Validate input
     if (!resetToken || !newPassword) {
       return res
         .status(400)
@@ -591,7 +946,7 @@ const forgotPassword = async (req, res) => {
         );
     }
 
-    // STEP 2
+    // STEP 2: Verify reset token
     let decoded;
 
     try {
@@ -604,14 +959,14 @@ const forgotPassword = async (req, res) => {
         );
     }
 
-    // STEP 3
+    // STEP 3: Verify token purpose
     if (decoded.purpose !== "password-reset") {
       return res
         .status(401)
         .json(new ApiResponse(401, null, "Invalid reset token", false));
     }
 
-    // STEP 4
+    // STEP 4: Find user
     const user = await User.findById(decoded.userId);
 
     if (!user) {
@@ -620,24 +975,94 @@ const forgotPassword = async (req, res) => {
         .json(new ApiResponse(404, null, "User not found", false));
     }
 
-    // STEP 5
-    const hashedPassword = await bcrypt.hash(newPassword, 12);
+    // STEP 5: Hash new password
+    user.password = await bcrypt.hash(newPassword, 12);
 
-    user.password = hashedPassword;
-
-    // Optional: invalidate all logged-in sessions
-    user.refreshToken = [];
-
+    // STEP 6: Save updated password
     await user.save();
 
-    // STEP 6
-    return res
-      .status(200)
-      .json(new ApiResponse(200, null, "Password changed successfully", true));
+    // STEP 7: Revoke ALL active sessions
+    const revocationResult = await revokeUserSessions({
+      userId: user._id,
+    });
+
+    // STEP 8: Record password reset activity
+    try {
+      await UserActivity.create({
+        userId: user._id,
+        actorUserId: user._id,
+
+        category: "SECURITY",
+        event: "PASSWORD_RESET_COMPLETED",
+
+        description: "Account password was successfully reset.",
+
+        status: "SUCCESS",
+
+        actorSnapshot: {
+          userId: user._id,
+          name: user.name,
+          profileImage: user.profileImage || null,
+        },
+
+        entity: {
+          type: "USER",
+          id: user._id,
+        },
+
+        metadata: {
+          revokedSessions: revocationResult.revokedCount,
+          requiresLogin: true,
+        },
+
+        requestId: req.requestId || req.id || null,
+
+        sessionId: null,
+
+        source: "API",
+        visibility: "PRIVATE",
+      });
+    } catch (activityError) {
+      console.error(
+        "Password reset activity logging failed:",
+        activityError.message
+      );
+    }
+
+    // STEP 9: Invalidate Redis session cache
+    try {
+      await invalidateCacheWithAudit({
+        keys: [userSessionKey(user._id.toString())],
+        event: "USER_PASSWORD_RESET",
+        entityType: "USER",
+        entityId: user._id.toString(),
+        actorId: user._id.toString(),
+      });
+    } catch (cacheError) {
+      console.error(
+        "Password reset cache invalidation failed:",
+        cacheError.message
+      );
+    }
+
+    // STEP 10: Success response
+    return res.status(200).json(
+      new ApiResponse(
+        200,
+        {
+          revokedSessions: revocationResult.revokedCount,
+          requiresLogin: true,
+        },
+        "Password reset successfully. Please login again.",
+        true
+      )
+    );
   } catch (error) {
+    console.error("Forgot password error:", error.message);
+
     return res
       .status(500)
-      .json(new ApiResponse(500, null, error.message, false));
+      .json(new ApiResponse(500, null, "Unable to reset password", false));
   }
 };
 
@@ -659,7 +1084,7 @@ const changePassword = async (req, res) => {
         );
     }
 
-    // STEP 2: Find logged-in user
+    // STEP 2: Find user
     const user = await User.findById(req.user.userId);
 
     if (!user) {
@@ -668,7 +1093,7 @@ const changePassword = async (req, res) => {
         .json(new ApiResponse(404, null, "User not found", false));
     }
 
-    // STEP 3: Verify old password
+    // STEP 3: Verify current password
     const isOldPasswordCorrect = await bcrypt.compare(
       oldPassword,
       user.password
@@ -682,7 +1107,7 @@ const changePassword = async (req, res) => {
         );
     }
 
-    // STEP 4: Prevent same password
+    // STEP 4: Ensure new password is different
     const isSamePassword = await bcrypt.compare(newPassword, user.password);
 
     if (isSamePassword) {
@@ -699,30 +1124,91 @@ const changePassword = async (req, res) => {
     }
 
     // STEP 5: Hash new password
-    const hashedPassword = await bcrypt.hash(newPassword, 12);
+    user.password = await bcrypt.hash(newPassword, 12);
 
-    user.password = hashedPassword;
-
-    // STEP 6: Logout all devices
-    user.refreshToken = [];
-
+    // STEP 6: Save password
     await user.save();
 
-    // STEP 7: Success response
-    return res
-      .status(200)
-      .json(
-        new ApiResponse(
-          200,
-          null,
-          "Password changed successfully. Please login again.",
-          true
-        )
+    // STEP 7: Revoke all OTHER sessions
+    const result = await revokeUserSessions({
+      userId: user._id,
+      excludeSessionId: req.user.sessionId,
+    });
+
+    // STEP 8: Record password change activity
+    try {
+      await UserActivity.create({
+        userId: user._id,
+        actorUserId: user._id,
+
+        category: "SECURITY",
+        event: "PASSWORD_CHANGED",
+
+        description: "Account password was successfully changed.",
+
+        status: "SUCCESS",
+
+        actorSnapshot: {
+          userId: user._id,
+          name: user.name,
+          profileImage: user.profileImage || null,
+        },
+
+        entity: {
+          type: "USER",
+          id: user._id,
+        },
+
+        metadata: {
+          revokedSessions: result.revokedCount,
+          currentSessionPreserved: true,
+        },
+
+        requestId: req.requestId || req.id || null,
+
+        sessionId: req.user.sessionId || null,
+
+        source: "API",
+        visibility: "PRIVATE",
+      });
+    } catch (activityError) {
+      console.error(
+        "Password change activity logging failed:",
+        activityError.message
       );
+    }
+
+    // STEP 9: Invalidate session-related cache
+    try {
+      await invalidateCacheWithAudit({
+        keys: [userSessionKey(user._id.toString())],
+        event: "USER_PASSWORD_CHANGED",
+        entityType: "USER",
+        entityId: user._id.toString(),
+        actorId: user._id.toString(),
+      });
+    } catch (cacheError) {
+      console.error("Session cache invalidation failed:", cacheError.message);
+    }
+
+    // STEP 10: Success response
+    return res.status(200).json(
+      new ApiResponse(
+        200,
+        {
+          revokedSessions: result.revokedCount,
+          currentSessionPreserved: true,
+        },
+        "Password changed successfully. Other devices have been logged out.",
+        true
+      )
+    );
   } catch (error) {
+    console.error("Change password error:", error.message);
+
     return res
       .status(500)
-      .json(new ApiResponse(500, null, error.message, false));
+      .json(new ApiResponse(500, null, "Unable to change password", false));
   }
 };
 
@@ -859,6 +1345,14 @@ const refreshAccessToken = async (req, res) => {
           userId: decoded.userId,
           sessionId: decoded.sessionId,
           req,
+        });
+
+        await invalidateCacheSafely({
+          keys: [userSessionKey(decoded.userId)],
+          event: "REFRESH_TOKEN_REUSE_SUSPECTED",
+          entityType: "SESSION",
+          entityId: String(session._id),
+          actorId: String(decoded.userId),
         });
       }
 
@@ -1047,6 +1541,92 @@ const updateUserProfile = async (req, res) => {
       } catch (cloudinaryError) {
         console.error(
           `Old profile image deletion failed: ${cloudinaryError.message}`
+        );
+      }
+    }
+
+    // STEP 11: Record profile activity
+    if (changedFields.length > 0) {
+      try {
+        await UserActivity.create({
+          userId: user._id,
+          actorUserId: req.user.userId,
+
+          category: "ACCOUNT",
+          event: "PROFILE_UPDATED",
+
+          description: "Account profile information was updated.",
+
+          status: "SUCCESS",
+
+          actorSnapshot: {
+            userId: user._id,
+            name: user.name,
+            profileImage: user.profileImage?.url || null,
+          },
+
+          entity: {
+            type: "USER",
+            id: user._id,
+          },
+
+          metadata: {
+            changedFields,
+          },
+
+          requestId: req.requestId || req.id || null,
+          sessionId: req.user.sessionId || null,
+
+          source: "API",
+          visibility: "PRIVATE",
+        });
+      } catch (activityError) {
+        console.error(
+          "Profile activity logging failed:",
+          activityError.message
+        );
+      }
+    }
+
+    // STEP 12: Record profile image activity
+    if (profileImageChanged) {
+      try {
+        await UserActivity.create({
+          userId: user._id,
+          actorUserId: req.user.userId,
+
+          category: "ACCOUNT",
+          event: "PROFILE_IMAGE_UPDATED",
+
+          description: "Account profile image was updated.",
+
+          status: "SUCCESS",
+
+          actorSnapshot: {
+            userId: user._id,
+            name: user.name,
+            profileImage: user.profileImage?.url || null,
+          },
+
+          entity: {
+            type: "USER",
+            id: user._id,
+          },
+
+          metadata: {
+            imageUpdated: true,
+          },
+
+          requestId: req.requestId || req.id || null,
+          sessionId: req.user.sessionId || null,
+
+          source: "API",
+          visibility: "PRIVATE",
+        });
+      } catch (activityError) {
+        console.error(
+          "Profile image activity logging failed:",
+          activityError.message
         );
       }
     }
@@ -1259,6 +1839,7 @@ const getCurrentUser = async (req, res) => {
  */
 
 // * -------------------------------------------------pending understand this ------------------------------------------------------------------------
+
 const deleteMyAccount = async (req, res, next) => {
   const GRACE_PERIOD_DAYS = 30;
   const MS_IN_DAY = 24 * 60 * 60 * 1000;
@@ -1269,7 +1850,7 @@ const deleteMyAccount = async (req, res, next) => {
   try {
     const now = new Date();
 
-    // 1. Atomic, idempotent soft delete (safe against double requests / races)
+    // 1. Atomic, idempotent soft delete
     const user = await User.findOneAndUpdate(
       { _id: userId, isDeleted: { $ne: true } },
       {
@@ -1279,10 +1860,13 @@ const deleteMyAccount = async (req, res, next) => {
           scheduledPurgeAt: new Date(
             now.getTime() + GRACE_PERIOD_DAYS * MS_IN_DAY
           ),
-          refreshTokens: [], // revoke all sessions (adapt to your schema)
+          refreshTokens: [],
         },
       },
-      { new: false, select: "_id email" }
+      {
+        new: false,
+        select: "_id email name profileImage",
+      }
     ).lean();
 
     if (!user) {
@@ -1291,18 +1875,80 @@ const deleteMyAccount = async (req, res, next) => {
         .json(new ApiResponse(404, null, "User not found", false));
     }
 
-    // 2. Clear auth cookies (access + refresh)
+    // 2. Record account deletion activity
+    try {
+      await UserActivity.create({
+        userId: user._id,
+        actorUserId: user._id,
+        targetUserId: user._id,
+
+        category: "ACCOUNT",
+        event: "ACCOUNT_DELETION_REQUESTED",
+
+        description:
+          "Account deletion requested. The account is scheduled for permanent deletion after 30 days.",
+
+        status: "SUCCESS",
+
+        actorSnapshot: {
+          userId: user._id,
+          name: user.name || "User",
+          profileImage: user.profileImage || null,
+        },
+
+        targetSnapshot: {
+          userId: user._id,
+          name: user.name || "User",
+          profileImage: user.profileImage || null,
+        },
+
+        entity: {
+          type: "USER",
+          id: user._id,
+        },
+
+        metadata: {
+          gracePeriodDays: GRACE_PERIOD_DAYS,
+          scheduledPurgeAt: new Date(
+            now.getTime() + GRACE_PERIOD_DAYS * MS_IN_DAY
+          ),
+        },
+
+        requestId: req.id || null,
+
+        sessionId: mongoose.Types.ObjectId.isValid(req.user.sessionId)
+          ? req.user.sessionId
+          : null,
+
+        source: "API",
+        visibility: "PRIVATE",
+
+        idempotencyKey: `account-deletion:${user._id}:${now.getTime()}`,
+
+        occurredAt: now,
+      });
+    } catch (activityError) {
+      // Activity logging must not undo a successful account deletion.
+      logger.error("Failed to record account deletion activity", {
+        userId,
+        error: activityError.message,
+      });
+    }
+
+    // 3. Clear authentication cookies
     clearAuthCookies(res);
 
-    // 3. Cache invalidation (best-effort: never fails the request,
-    //    remaining keys expire through their TTL)
+    // 4. Cache invalidation (best effort)
     const deleteByPattern = async (pattern) => {
       const stream = redisClient.scanStream({
         match: pattern,
         count: SCAN_COUNT,
       });
+
       for await (const keys of stream) {
-        if (keys.length) await redisClient.unlink(...keys); // non-blocking
+        if (keys.length) {
+          await redisClient.unlink(...keys);
+        }
       }
     };
 
@@ -1317,7 +1963,7 @@ const deleteMyAccount = async (req, res, next) => {
       deleteCache(emailVerificationOtpKey(user.email)),
       deleteCache(passwordResetOtpKey(user.email)),
 
-      // Pattern keys (pagination / versioned variants). Uses SCAN, never KEYS.
+      // Pattern-based keys
       deleteByPattern(`user:activity:${userId}:*`),
       deleteByPattern(`user:notifications:${userId}:*`),
       deleteByPattern("users:profile:*"),
@@ -1333,13 +1979,21 @@ const deleteMyAccount = async (req, res, next) => {
       }
     });
 
-    logger.info("Account soft-deleted", { userId, ip: req.ip });
+    // 5. Log successful deletion request
+    logger.info("Account soft-deleted", {
+      userId,
+      ip: req.ip,
+    });
 
     return res
       .status(200)
       .json(new ApiResponse(200, null, "Account deleted successfully", true));
   } catch (error) {
-    logger.error("deleteMyAccount failed", { userId, error: error.message });
+    logger.error("deleteMyAccount failed", {
+      userId,
+      error: error.message,
+    });
+
     return next(error);
   }
 };
@@ -1498,11 +2152,12 @@ const searchUser = async (req, res) => {
 
 const generateEmailVerificationOtp = async (req, res) => {
   let cacheKey;
-  let hashedOtp;
+  let cacheValue;
+
   const OTP_TTL = 300; // 5 minutes
 
   try {
-    // STEP 1: Get authenticated user ID from JWT middleware
+    // STEP 1: Validate authenticated user ID
     const userId = req.user?.userId;
 
     if (!userId || !mongoose.Types.ObjectId.isValid(userId)) {
@@ -1513,7 +2168,7 @@ const generateEmailVerificationOtp = async (req, res) => {
 
     // STEP 2: Find user
     const user = await User.findById(userId)
-      .select("_id email isVerified")
+      .select("_id email name profileImage isVerified")
       .lean();
 
     if (!user) {
@@ -1529,7 +2184,7 @@ const generateEmailVerificationOtp = async (req, res) => {
         .json(new ApiResponse(409, null, "Email is already verified", false));
     }
 
-    // STEP 4: Check OTP hashing secret
+    // STEP 4: Validate OTP hashing secret
     const pepper = process.env.EMAIL_OTP_PEPPER;
 
     if (!pepper || pepper.length < 32) {
@@ -1548,27 +2203,24 @@ const generateEmailVerificationOtp = async (req, res) => {
     }
 
     // STEP 5: Generate Redis key
-    cacheKey = emailVerificationOtpKey(userId);
+    cacheKey = emailVerificationOtpKey(user._id);
 
     // STEP 6: Generate cryptographically secure OTP
     const otp = crypto.randomInt(100000, 1000000).toString();
 
     // STEP 7: Hash OTP using HMAC-SHA256
-    hashedOtp = crypto.createHash("sha256").update(otp).digest("hex");
+    const otpHash = crypto
+      .createHmac("sha256", pepper)
+      .update(otp)
+      .digest("hex");
 
-    const cacheValue = JSON.stringify({
+    cacheValue = JSON.stringify({
       otpHash,
       email: user.email.trim().toLowerCase(),
     });
 
     // STEP 8: Atomically store OTP
-    // Redis SET key value EX 300 NX
-    // NX prevents concurrent requests from overwriting OTP.
-    const stored = await setCache(
-      emailVerificationOtpKey(user._id),
-      cacheValue,
-      OTP_TTL
-    );
+    const stored = await setCache(cacheKey, cacheValue, OTP_TTL);
 
     if (!stored) {
       return res
@@ -1591,8 +2243,8 @@ const generateEmailVerificationOtp = async (req, res) => {
         text: `Your FlowDo verification OTP is ${otp}. It expires in 5 minutes. Do not share this code with anyone.`,
       });
     } catch (emailError) {
-      // Delete only if this request's OTP is still stored.
-      await deleteCacheIfValueMatches(cacheKey, hashedOtp);
+      // Delete only this request's OTP.
+      await deleteCacheIfValueMatches(cacheKey, cacheValue);
 
       logger.error(
         {
@@ -1614,7 +2266,59 @@ const generateEmailVerificationOtp = async (req, res) => {
         );
     }
 
-    // STEP 10: Success response
+    // STEP 10: Record successful OTP delivery
+    try {
+      await UserActivity.create({
+        userId: user._id,
+        actorUserId: user._id,
+
+        category: "EMAIL",
+        event: "EMAIL_VERIFICATION_REQUESTED",
+
+        description: "Requested an email verification OTP.",
+
+        status: "SUCCESS",
+
+        actorSnapshot: {
+          userId: user._id,
+          name: user.name || "User",
+          profileImage: user.profileImage || null,
+        },
+
+        entity: {
+          type: "EMAIL",
+          id: null,
+        },
+
+        metadata: {
+          expiresInSeconds: OTP_TTL,
+        },
+
+        requestId: req.id || null,
+
+        sessionId: mongoose.Types.ObjectId.isValid(req.user?.sessionId)
+          ? req.user.sessionId
+          : null,
+
+        source: "API",
+        visibility: "PRIVATE",
+
+        idempotencyKey: `email-verification:${user._id}:${req.id || new mongoose.Types.ObjectId()}`,
+
+        occurredAt: new Date(),
+      });
+    } catch (activityError) {
+      // Activity failure must not affect successful email delivery.
+      logger.error(
+        {
+          err: activityError,
+          userId,
+        },
+        "Failed to record email verification activity"
+      );
+    }
+
+    // STEP 11: Success response
     logger.info({ userId }, "Email verification OTP generated and delivered");
 
     return res
@@ -2012,9 +2716,10 @@ const generateUpdateEmailOtp = async (req, res) => {
   let otpKey;
   let cooldownKey;
   let otpCreated = false;
+  let cooldownAcquired = false;
 
   try {
-    // 1. Validate authenticated user
+    // STEP 1: Validate authenticated user
     const userId = req.user?.userId;
 
     if (!userId) {
@@ -2029,8 +2734,10 @@ const generateUpdateEmailOtp = async (req, res) => {
         .json(new ApiResponse(400, null, "Invalid user ID", false));
     }
 
-    // 2. Find the authenticated user
-    const user = await User.findById(userId).select("_id name email").lean();
+    // STEP 2: Find authenticated user
+    const user = await User.findById(userId)
+      .select("_id name email profileImage")
+      .lean();
 
     if (!user) {
       return res
@@ -2038,11 +2745,11 @@ const generateUpdateEmailOtp = async (req, res) => {
         .json(new ApiResponse(404, null, "User not found", false));
     }
 
-    // 3. Define Redis keys
+    // STEP 3: Define Redis keys
     otpKey = updateEmailOtp(userId);
     cooldownKey = `update-email-otp:cooldown:${userId}`;
 
-    // 4. Check whether an active OTP exists
+    // STEP 4: Check existing OTP
     const existingOtp = await getCache(otpKey);
 
     if (existingOtp) {
@@ -2058,15 +2765,13 @@ const generateUpdateEmailOtp = async (req, res) => {
         );
     }
 
-    // 5. Atomically acquire a 60-second cooldown
-    // Use the Redis client exposed by your existing Redis service.
-    // Adapt this call if your service uses a different API.
-    const cooldownAcquired = await setCache(cooldownKey, "1", {
+    // STEP 5: Acquire cooldown
+    const cooldownResult = await setCache(cooldownKey, "1", {
       NX: true,
       EX: 60,
     });
 
-    if (cooldownAcquired !== "OK") {
+    if (cooldownResult !== "OK") {
       return res
         .status(429)
         .json(
@@ -2079,24 +2784,51 @@ const generateUpdateEmailOtp = async (req, res) => {
         );
     }
 
-    // 6. Generate a cryptographically secure six-digit OTP
+    cooldownAcquired = true;
+
+    // STEP 6: Generate secure OTP
     const otp = crypto.randomInt(100000, 1000000).toString();
 
-    // 7. Hash OTP using SHA-256 before Redis storage
+    // STEP 7: Hash OTP
     const hashedOtp = crypto.createHash("sha256").update(otp).digest("hex");
 
-    // 8. Store the hash with a five-minute expiration
-    await setCache(otpKey, hashedOtp, 300);
+    // STEP 8: Store OTP
+    const stored = await setCache(otpKey, hashedOtp, 300);
+
+    if (!stored) {
+      await deleteCache(cooldownKey);
+      cooldownAcquired = false;
+
+      return res
+        .status(500)
+        .json(
+          new ApiResponse(
+            500,
+            null,
+            "Unable to generate OTP. Please try again later.",
+            false
+          )
+        );
+    }
+
     otpCreated = true;
 
-    // 9. Send OTP email
+    // STEP 9: Send OTP email
     try {
       await sendUpdateEmailOtp(user, otp);
     } catch (emailError) {
-      // Invalidate the OTP and cooldown if email sending fails
       await Promise.allSettled([deleteCache(otpKey), deleteCache(cooldownKey)]);
 
-      console.error("Update email OTP delivery failed:", emailError.message);
+      otpCreated = false;
+      cooldownAcquired = false;
+
+      logger.error(
+        {
+          err: emailError,
+          userId,
+        },
+        "Update email OTP delivery failed"
+      );
 
       return res
         .status(500)
@@ -2110,7 +2842,62 @@ const generateUpdateEmailOtp = async (req, res) => {
         );
     }
 
-    // 10. Return success without exposing the OTP
+    // STEP 10: Record successful email change request
+    try {
+      await UserActivity.create({
+        userId: user._id,
+        actorUserId: user._id,
+
+        category: "EMAIL",
+        event: "EMAIL_CHANGE_REQUESTED",
+
+        description: "Requested an OTP to change the account email address.",
+
+        status: "SUCCESS",
+
+        actorSnapshot: {
+          userId: user._id,
+          name: user.name || "User",
+          profileImage: user.profileImage || null,
+        },
+
+        entity: {
+          type: "EMAIL",
+          id: null,
+        },
+
+        metadata: {
+          otpExpiresInSeconds: 300,
+          cooldownSeconds: 60,
+        },
+
+        requestId: req.id || null,
+
+        sessionId: mongoose.Types.ObjectId.isValid(req.user?.sessionId)
+          ? req.user.sessionId
+          : null,
+
+        source: "API",
+        visibility: "PRIVATE",
+
+        idempotencyKey: `email-change-request:${user._id}:${req.id || new mongoose.Types.ObjectId()}`,
+
+        occurredAt: new Date(),
+      });
+    } catch (activityError) {
+      // Activity logging failure must not affect OTP delivery.
+      logger.error(
+        {
+          err: activityError,
+          userId,
+        },
+        "Failed to record email change request activity"
+      );
+    }
+
+    // STEP 11: Success response
+    logger.info({ userId }, "Update email OTP generated and delivered");
+
     return res
       .status(200)
       .json(
@@ -2122,20 +2909,26 @@ const generateUpdateEmailOtp = async (req, res) => {
         )
       );
   } catch (error) {
-    // Clean up only keys associated with this request
+    // STEP 12: Clean up only resources acquired by this request
     const cleanup = [];
 
     if (otpCreated && otpKey) {
       cleanup.push(deleteCache(otpKey));
     }
 
-    if (cooldownKey) {
+    if (cooldownAcquired && cooldownKey) {
       cleanup.push(deleteCache(cooldownKey));
     }
 
     await Promise.allSettled(cleanup);
 
-    console.error("Generate update email OTP error:", error.message);
+    logger.error(
+      {
+        err: error,
+        userId: req.user?.userId,
+      },
+      "Generate update email OTP failed"
+    );
 
     return res
       .status(500)
@@ -3045,7 +3838,7 @@ const getUserSessions = async (req, res) => {
     }
 
     const currentSessionId = req.user?.sessionId;
-    const cacheKey = userSessionsKey(userId);
+    const cacheKey = userSessionKey(userId);
 
     // 2. Try Redis cache
     const cachedSessions = await getCache(cacheKey);
@@ -3298,9 +4091,10 @@ const resendEmailVerificationOTP = async (req, res) => {
   let otpKey;
   let cooldownKey;
   let otpStored = false;
+  let cooldownAcquired = false;
 
   try {
-    // 1. Validate authenticated user
+    // STEP 1: Validate authenticated user
     const userId = req.user?.userId;
 
     if (!userId) {
@@ -3315,9 +4109,9 @@ const resendEmailVerificationOTP = async (req, res) => {
         .json(new ApiResponse(400, null, "Invalid user ID", false));
     }
 
-    // 2. Find user
+    // STEP 2: Find user
     const user = await User.findById(userId)
-      .select("_id email name isVerified")
+      .select("_id email name profileImage isVerified")
       .lean();
 
     if (!user) {
@@ -3326,7 +4120,7 @@ const resendEmailVerificationOTP = async (req, res) => {
         .json(new ApiResponse(404, null, "User not found", false));
     }
 
-    // 3. Check verification status
+    // STEP 3: Check verification status
     if (user.isVerified) {
       return res
         .status(409)
@@ -3335,11 +4129,11 @@ const resendEmailVerificationOTP = async (req, res) => {
         );
     }
 
-    // 4. Define Redis keys
+    // STEP 4: Define Redis keys
     otpKey = emailVerificationOtpKey(userId);
     cooldownKey = `email:verification:resend:${userId}`;
 
-    // 5. Atomically acquire resend cooldown (60 seconds)
+    // STEP 5: Acquire resend cooldown
     const cooldownCreated = await redisClient.set(cooldownKey, "1", {
       NX: true,
       EX: 60,
@@ -3347,45 +4141,67 @@ const resendEmailVerificationOTP = async (req, res) => {
 
     if (cooldownCreated !== "OK") {
       const ttl = await redisClient.ttl(cooldownKey);
+      const retryAfter = Math.max(ttl, 1);
 
       return res
         .status(429)
         .json(
           new ApiResponse(
             429,
-            { retryAfter: Math.max(ttl, 1) },
-            `Please wait ${Math.max(ttl, 1)} seconds before requesting another OTP`,
+            { retryAfter },
+            `Please wait ${retryAfter} seconds before requesting another OTP`,
             false
           )
         );
     }
 
-    // 6. Generate a cryptographically secure OTP
+    cooldownAcquired = true;
+
+    // STEP 6: Generate secure OTP
     const otp = crypto.randomInt(100000, 1000000).toString();
 
-    // 7. Hash OTP before storing it in Redis
+    // STEP 7: Hash OTP using bcrypt
     const hashedOtp = await bcrypt.hash(otp, 10);
 
-    // 8. Store OTP hash with a five-minute TTL
-    await redisClient.set(otpKey, hashedOtp, {
+    // STEP 8: Store OTP with five-minute expiration
+    const stored = await redisClient.set(otpKey, hashedOtp, {
       EX: 300,
     });
 
+    if (stored !== "OK") {
+      return res
+        .status(500)
+        .json(
+          new ApiResponse(
+            500,
+            null,
+            "Unable to generate verification OTP",
+            false
+          )
+        );
+    }
+
     otpStored = true;
 
-    // 9. Send OTP email
+    // STEP 9: Send verification email
     try {
       await sendEmailVerificationOtp(user, otp);
     } catch (emailError) {
-      // Remove the unusable OTP and cooldown on email failure
       await Promise.allSettled([
         redisClient.del(otpKey),
         redisClient.del(cooldownKey),
       ]);
 
       otpStored = false;
+      cooldownAcquired = false;
 
-      console.error("Email verification delivery failed:", emailError.message);
+      logger.error(
+        {
+          err: emailError,
+          userId,
+        },
+        "Email verification OTP delivery failed"
+      );
 
       return res
         .status(500)
@@ -3399,7 +4215,63 @@ const resendEmailVerificationOTP = async (req, res) => {
         );
     }
 
-    // 10. Return success without exposing OTP
+    // STEP 10: Record successful resend activity
+    try {
+      await UserActivity.create({
+        userId: user._id,
+        actorUserId: user._id,
+
+        category: "EMAIL",
+        event: "EMAIL_VERIFICATION_REQUESTED",
+
+        description: "Requested a new email verification OTP.",
+
+        status: "SUCCESS",
+
+        actorSnapshot: {
+          userId: user._id,
+          name: user.name || "User",
+          profileImage: user.profileImage || null,
+        },
+
+        entity: {
+          type: "EMAIL",
+          id: null,
+        },
+
+        metadata: {
+          action: "RESEND",
+          expiresInSeconds: 300,
+          cooldownSeconds: 60,
+        },
+
+        requestId: req.id || null,
+
+        sessionId: mongoose.Types.ObjectId.isValid(req.user?.sessionId)
+          ? req.user.sessionId
+          : null,
+
+        source: "API",
+        visibility: "PRIVATE",
+
+        idempotencyKey: `email-verification-resend:${user._id}:${req.id || new mongoose.Types.ObjectId()}`,
+
+        occurredAt: new Date(),
+      });
+    } catch (activityError) {
+      // Activity logging must not affect successful OTP delivery.
+      logger.error(
+        {
+          err: activityError,
+          userId,
+        },
+        "Failed to record email verification resend activity"
+      );
+    }
+
+    // STEP 11: Return success
+    logger.info({ userId }, "Email verification OTP resent successfully");
+
     return res.status(200).json(
       new ApiResponse(
         200,
@@ -3412,20 +4284,26 @@ const resendEmailVerificationOTP = async (req, res) => {
       )
     );
   } catch (error) {
-    // Clean up OTP only if this request stored it
+    // STEP 12: Cleanup resources acquired by this request
     const cleanupTasks = [];
 
     if (otpStored && otpKey) {
       cleanupTasks.push(redisClient.del(otpKey));
     }
 
-    if (cooldownKey) {
+    if (cooldownAcquired && cooldownKey) {
       cleanupTasks.push(redisClient.del(cooldownKey));
     }
 
     await Promise.allSettled(cleanupTasks);
 
-    console.error("resendEmailVerificationOTP error:", error.message);
+    logger.error(
+      {
+        err: error,
+        userId: req.user?.userId,
+      },
+      "Resend email verification OTP failed"
+    );
 
     return res
       .status(500)
@@ -3446,9 +4324,9 @@ const resendEmailVerificationOTP = async (req, res) => {
 // Authentication middleware must run before this controller.
 // ----------------------------------------------------------
 
-export const sessionRevocation = async (req, res) => {
+const sessionRevocation = async (req, res) => {
   try {
-    // 1. Get authenticated user and target session
+    // STEP 1: Get authenticated user and target session
     const userId = req.user?.userId;
     const { sessionId } = req.params;
 
@@ -3458,7 +4336,7 @@ export const sessionRevocation = async (req, res) => {
         .json(new ApiResponse(401, null, "Authentication required", false));
     }
 
-    // 2. Validate session ID before querying MongoDB
+    // STEP 2: Validate session ID
     if (!sessionId || !mongoose.isValidObjectId(sessionId)) {
       return res
         .status(400)
@@ -3467,9 +4345,7 @@ export const sessionRevocation = async (req, res) => {
 
     const now = new Date();
 
-    // 3. Atomically revoke only a session owned by this user.
-    // The ownership check prevents users from revoking
-    // sessions belonging to other accounts.
+    // STEP 3: Atomically revoke session belonging to this user
     const revokedSession = await Session.findOneAndUpdate(
       {
         _id: sessionId,
@@ -3489,15 +4365,68 @@ export const sessionRevocation = async (req, res) => {
       }
     );
 
-    // Do not reveal whether another user's session exists.
     if (!revokedSession) {
       return res
         .status(404)
         .json(new ApiResponse(404, null, "Active session not found", false));
     }
 
-    // 4. If the user revoked their CURRENT session,
-    // clear its browser cookies too.
+    // STEP 4: Invalidate cached sessions
+    await invalidateCacheSafely({
+      keys: [userSessionKey(userId)],
+      event: "SESSION_REVOKED",
+      entityType: "SESSION",
+      entityId: revokedSession._id,
+      actorId: userId,
+    });
+
+    // STEP 5: Record session revocation activity
+    try {
+      await UserActivity.create({
+        userId: userId,
+        actorUserId: userId,
+
+        category: "AUTHENTICATION",
+        event: "SESSION_REVOKED",
+
+        description: "A user session was revoked successfully.",
+
+        status: "SUCCESS",
+
+        entity: {
+          type: "SESSION",
+          id: revokedSession._id,
+        },
+
+        metadata: {
+          revokedOwnSession: req.user.sessionId === sessionId,
+        },
+
+        requestId: req.id || null,
+
+        sessionId: mongoose.isValidObjectId(req.user.sessionId)
+          ? req.user.sessionId
+          : null,
+
+        source: "API",
+        visibility: "PRIVATE",
+
+        idempotencyKey: `session-revoked:${revokedSession._id}`,
+
+        occurredAt: now,
+      });
+    } catch (activityError) {
+      logger.error(
+        {
+          err: activityError,
+          userId,
+          sessionId: revokedSession._id,
+        },
+        "Failed to record session revocation activity"
+      );
+    }
+
+    // STEP 6: Clear cookies if current session was revoked
     if (req.user.sessionId === sessionId) {
       const cookieOptions = {
         httpOnly: true,
@@ -3510,7 +4439,7 @@ export const sessionRevocation = async (req, res) => {
       res.clearCookie("refreshToken", cookieOptions);
     }
 
-    // 5. Return a safe response; never expose tokens.
+    // STEP 7: Return safe response
     return res
       .status(200)
       .json(
@@ -3522,7 +4451,14 @@ export const sessionRevocation = async (req, res) => {
         )
       );
   } catch (error) {
-    console.error("Session revocation error:", error);
+    logger.error(
+      {
+        err: error,
+        userId: req.user?.userId,
+        sessionId: req.params?.sessionId,
+      },
+      "Session revocation failed"
+    );
 
     return res
       .status(500)
@@ -3647,6 +4583,50 @@ const restoreMyAccount = async (req, res, next) => {
     if (!restoredUser) {
       // Lost a race (already restored or purged)
       return invalidResponse();
+    }
+
+    // 6. Record account restoration activity
+    try {
+      await UserActivity.create({
+        userId: user._id,
+        actorUserId: user._id,
+
+        category: "ACCOUNT",
+        event: "ACCOUNT_RESTORED",
+
+        description: "Your account was successfully restored.",
+
+        status: "SUCCESS",
+
+        actorSnapshot: {
+          userId: user._id,
+          name: "Account Owner",
+          profileImage: null,
+        },
+
+        entity: {
+          type: "USER",
+          id: user._id,
+        },
+
+        metadata: {
+          restorationMethod: "PASSWORD_VERIFICATION",
+          restoredAt: new Date(),
+          ip: req.ip,
+        },
+
+        requestId: req.id ?? null,
+
+        source: "API",
+        visibility: "PRIVATE",
+
+        idempotencyKey: `account-restored:${user._id}:${restoredUser._id}`,
+      });
+    } catch (activityError) {
+      logger.error("Failed to record account restoration activity", {
+        userId: String(user._id),
+        error: activityError.message,
+      });
     }
 
     // 5. Cache invalidation (best-effort, never fails the request).
@@ -3914,10 +4894,6 @@ export {
   markAllNotificationsAsRead,
   resendEmailVerificationOTP,
   sessionRevocation,
-  emailChangeSecurity,
-  cacheInvalidationAudit,
-  // accountDeletionReAuthentication,
-  // exportUserData,
   securityEvents,
   restoreMyAccount,
 };

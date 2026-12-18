@@ -1,6 +1,6 @@
 import express from "express";
 import * as Sentry from "@sentry/node";
-import { metricsMiddleware } from "./middlewares/metrics.middleware.js";
+import { metricsMiddleware } from "./middlewears/metrics.middleware.js";
 import cors from "cors";
 import helmet from "helmet";
 import cookieParser from "cookie-parser";

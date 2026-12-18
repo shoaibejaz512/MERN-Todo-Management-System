@@ -2,18 +2,18 @@
 // (connect to MongoDB before starting the worker, same as your server does)
 import { Worker } from "bullmq";
 import { once } from "events";
-import { User } from "../models/User.js";
-import { SingleTodo } from "../models/SingleTodo.js";
-import { Todo } from "../models/Todo.js";
-import { SubTodo } from "../models/SubTodo.js";
-import { Comment } from "../models/Comment.js";
-import { Notification } from "../models/Notification.js";
-import { TaskActivity } from "../models/TaskActivity.js";
+import { User } from "../models/user.model.js";
+import { SingleTodo } from "../models/singleTodo.model.js";
+import { Todo } from "../models/todo.model.js";
+import { SubTodo } from "../models/subTodo.model.js";
+import { Comment } from "../models/comment.model.js";
+import { Notification } from "../models/notification.model.js";
+import { TaskActivity } from "../models/taskactivity.model.js";
 import { DataExport } from "../models/DataExport.model.js";
 import { EXPORT_QUEUE_NAME, exportConnection } from "../queues/exportQueue.js";
-import cloudinary from "../config/cloudinary.js";
-import { sendEmail } from "../utils/sendEmail.js"; // adapt to your email utility
-import logger from "../utils/logger.js";
+import cloudinary from "../config/cloudinary.config.js";
+import { sendDataExportReadyEmail } from "../service/nodemailers/emailService.js"; // adapt to your email utility
+import logger from "../config/logger.js";
 
 const EXPORT_VALIDITY_HOURS = 24;
 const FORMAT_VERSION = 1;
@@ -249,17 +249,27 @@ const buildExport = async (job) => {
   }
 
   // Email failure must not fail the export itself
+
+  // Email failure must not fail the export itself
   try {
-    await sendEmail({
-      to: user.email,
-      subject: "Your data export is ready",
-      html: `<p>Hi ${user.name},</p>
-        <p>Your data export is ready. Log in and download it within ${EXPORT_VALIDITY_HOURS} hours:</p>
-        <p><a href="${process.env.CLIENT_URL}/settings/data-export/${exportId}">Download my data</a></p>
-        <p>If you did not request this, please change your password immediately.</p>`,
+    const downloadUrl = `${process.env.CLIENT_URL}/settings/data-export/${exportId}`;
+
+    await sendDataExportReadyEmail({
+      user,
+      downloadUrl,
+      validityHours: EXPORT_VALIDITY_HOURS,
+    });
+
+    logger.info("Data export notification email sent", {
+      exportId,
+      userId: String(userId),
     });
   } catch (mailError) {
-    logger.error("Export email failed", { exportId, error: mailError.message });
+    logger.error("Export email failed", {
+      exportId,
+      userId: String(userId),
+      error: mailError.message,
+    });
   }
 
   logger.info("Data export completed", {
@@ -267,7 +277,7 @@ const buildExport = async (job) => {
     userId: String(userId),
     bytes: finalized.sizeBytes,
   });
-};
+};;
 
 /* ---------- worker wiring ---------- */
 

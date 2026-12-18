@@ -5,6 +5,7 @@ import { welcomeTemplate } from "./emailTemplates/welcomeTemplate.email.js";
 import { emailVerificationOtpTemplate } from "./emailTemplates/emailVerificationOtpTemplate.email.js";
 import transporter from "../../config/nodemailer.config.js";
 import { updateEmailOtpTemplate } from "./emailTemplates/updateEmailOtpTemplate.email.js";
+import { dataExportReadyTemplate } from "./emailTemplates/dataExportReadyTemplate.email.js";
 
 const MAX_RETRIES = 5;
 const RETRY_DELAY_MS = 3000;
@@ -86,6 +87,27 @@ export async function sendEmailVerificationOtp(user, otp) {
     buildMailOptions({
       to: user.email,
       subject: "Verify your FlowDo email",
+      html,
+    })
+  );
+}
+
+
+export async function sendDataExportReadyEmail({
+  user,
+  downloadUrl,
+  validityHours = 24,
+}) {
+  const html = dataExportReadyTemplate({
+    name: user.name,
+    downloadUrl,
+    validityHours,
+  });
+
+  return sendMailWithRetry(
+    buildMailOptions({
+      to: user.email,
+      subject: "Your FlowDo data export is ready",
       html,
     })
   );

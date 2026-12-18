@@ -1,4 +1,4 @@
-import redisClient from "../config/redis.config.js";
+import redisClient from "../../config/redis.config.js";
 
 export const getCache = async (key) => { // getCache function retrieves the cached data from Redis using the provided key. It returns null if the data is not found, otherwise it parses and returns the JSON data.
   const data = await redisClient.get(key);

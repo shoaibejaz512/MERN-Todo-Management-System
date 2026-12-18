@@ -1,7 +1,7 @@
 import { RateLimiterRedis } from "rate-limiter-flexible";
 
-import { redisClient } from "../config/redis.js";
-import ApiResponse from "../utils/ApiResponse.js";
+import redisClient from "../../config/redis.config.js";
+import ApiResponse from "../../utils/apiResponseHandler.js";
 
 export const updateEmailOtpRateLimiter = new RateLimiterRedis({
   storeClient: redisClient,

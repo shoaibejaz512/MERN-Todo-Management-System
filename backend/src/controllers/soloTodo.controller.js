@@ -9,36 +9,15 @@ import { Invite } from "../models/invite.model.js";
 import { io } from "../../server.js";
 import { Comment } from "../models/comment.model.js";
 
-
 // controllers/todo.controller.js
 
-
-
-import { invalidateCacheWithAudit } from "../services/cacheInvalidationAudit.service.js";
-import {
-  soloTaskKey,
-  soloProgressKey,
-} from "../utils/cacheKeys.js";
+import { invalidateCacheWithAudit } from "../service/cacheInvalidationAudit.service.js";
+import { invalidateCacheSafely } from "../utils/cacheInvalidation.js";
+import { soloTaskKey, soloProgressKey } from "../utils/chacheKeys.js";
 
 // MongoDB task update successful hone ke baad:
 
-const auditResult = await invalidateCacheWithAudit({
-  keys: [
-    soloTaskKey(taskId),
-    soloProgressKey(taskId),
-  ],
-  event: "SOLO_TASK_UPDATED",
-  entityType: "SOLO_TASK",
-  entityId: taskId,
-  actorId: req.user.userId,
-});
-
-if (!auditResult.success) {
-  console.error("Task updated, but cache invalidation failed.");
-}
-
 // Iske baad apna existing success response bhejo.
-
 
 export const createSoloTodo = async (req, res) => {
   const session = await mongoose.startSession();
@@ -859,6 +838,25 @@ export const updateTask = async (req, res) => {
           new ApiResponse(200, todo, "No changes were made to the task.", true)
         );
     }
+
+    // ==========================================
+    // STEP 14: CACHE INVALIDATION
+    // ==========================================
+
+    const taskId = todo._id.toString();
+
+    // Invalidate personal task-related caches
+    await invalidateCacheSafely({
+      keys: [soloTaskKey(taskId), soloProgressKey(taskId)],
+
+      event: "SOLO_TASK_UPDATED",
+
+      entityType: "SOLO_TASK",
+
+      entityId: todo._id,
+
+      actorId: userId,
+    });
 
     // ==========================================
     // STEP 14: Emit Notifications
