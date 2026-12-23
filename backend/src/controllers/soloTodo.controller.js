@@ -18,8 +18,10 @@ import {
   soloProgressKey,
   soloTasksKey,
   soloArchiveKey,
+  soloArchiveListKey,
 } from "../utils/chacheKeys.js";
 import { getCache, setCache } from "../service/redis/redis.service.js";
+import { green } from "colorette";
 
 // MongoDB task update successful hone ke baad:
 
@@ -6286,7 +6288,8 @@ export const getSoloArchivedTask = async (req,res) => {
     }
 
     //if chache misss fetch the data from db and set it into redis cache
-    let soloArchivedTask = await SingleTodo.find({
+    let soloArchivedTask = await SingleTodo.findOne({
+      _id:id,
       isArchived:true
     }).lean();
 
@@ -6304,6 +6307,28 @@ export const getSoloArchivedTask = async (req,res) => {
     return res.status(500).json(new ApiResponse(500,null,error.message,false));
   }
 }
-export const getSoloArchiedTasks = async (req,res) => {}
+export const getSoloArchiedTasks = async (req,res) => {
+  try {
+    // get the data from cahce redis
+    const solo_Tasks_Data = await getCache(soloArchiveListKey);
+    if(solo_Tasks_Data){
+      console.log(green("Get the data from redis caching"))
+      return res.status(200).json(new ApiResponse(200,{data:solo_Tasks_Data},"Data retreived successfully",true));
+    }
+
+    const archived_Tasks = await SingleTodo.find({
+      isArchived:true,
+    }).lean()
+    if(!archived_Tasks){
+      return res.status(404).json(new ApiResponse(404,null,"Data not found",false));
+    }
+
+    await setCache(soloArchiveListKey,archived_Tasks,500);
+
+    return res.status(200).json(new ApiResponse(200,{data:archived_Tasks},"Data retreived successfully",true))
+  } catch (error) {
+    return res.status(500).json(new ApiResponse(500,null,error.message,false));
+  }
+}
 export const getDeletedTask = async (req,res) => {}
 export const getDeletedTasks = async (req,res) => {}
