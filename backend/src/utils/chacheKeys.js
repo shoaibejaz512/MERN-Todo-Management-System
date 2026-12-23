@@ -1,4 +1,14 @@
+export const soloArchiveKey = (taskId) => `solo:archive:${taskId}`; // TODO: we can use this key to store the archived solo tasks for a user. This will help us to keep track of the archived tasks and also to restore them if needed.
+
+export const soloArchiveListKey = () => `solo:archive:list`; // TODO: we can use this key to store the list of archived solo tasks for a user. This will help us to keep track of the archived tasks and also to restore them if needed.
+
+export const soloDeletedKey = (taskId) => `solo:deleted:${taskId}`; // TODO: we can use this key to store the deleted solo tasks for a user. This will help us to keep track of the deleted tasks and also to restore them if needed.
+
+export const soloDeletedListKey = () => `solo:deleted:list`; // TODO: we can use this key to store the list of deleted solo tasks for a user. This will help us to keep track of the deleted tasks and also to restore them if needed.
+
 export const soloTaskKey = (taskId) => `solo:task:${taskId}`;
+
+export const soloTasksKey = () =>  `solo:tasks`
 
 export const soloProgressKey = (taskId) => `solo:progress:${taskId}`;
 
@@ -43,3 +53,7 @@ export const userNotificationVersionKey = (userId) =>
 
 export const userNotificationVersionedKey = (userId, page, limit, version) =>
   `user:notifications:${userId}:v${version}:page:${page}:limit:${limit}`;
+
+
+
+// * ============================= REDIS KEYS FOR SOLOTODO==========================

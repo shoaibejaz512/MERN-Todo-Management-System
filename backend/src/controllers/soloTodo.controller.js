@@ -13,7 +13,13 @@ import { Comment } from "../models/comment.model.js";
 
 import { invalidateCacheWithAudit } from "../service/cacheInvalidationAudit.service.js";
 import { invalidateCacheSafely } from "../utils/cacheInvalidation.js";
-import { soloTaskKey, soloProgressKey } from "../utils/chacheKeys.js";
+import {
+  soloTaskKey,
+  soloProgressKey,
+  soloTasksKey,
+  soloArchiveKey,
+} from "../utils/chacheKeys.js";
+import { getCache, setCache } from "../service/redis/redis.service.js";
 
 // MongoDB task update successful hone ke baad:
 
@@ -1181,6 +1187,49 @@ export const updateTaskStatus = async (req, res) => {
     }
 
     // ==========================================
+    // STEP 11: CACHE INVALIDATION
+    // ==========================================
+
+    const taskId = todo._id.toString();
+
+    const isCollaborative =
+      Array.isArray(todo.participants) && todo.participants.length > 0;
+
+    if (isCollaborative) {
+      // ========================================
+      // COLLABORATIVE TASK CACHE INVALIDATION
+      // ========================================
+
+      await invalidateCacheSafely({
+        keys: [groupTaskKey(taskId), groupProgressKey(taskId)],
+
+        event: "GROUP_TASK_STATUS_UPDATED",
+
+        entityType: "GROUP_TASK",
+
+        entityId: todo._id,
+
+        actorId: userId,
+      });
+    } else {
+      // ========================================
+      // PERSONAL TASK CACHE INVALIDATION
+      // ========================================
+
+      await invalidateCacheSafely({
+        keys: [soloTaskKey(taskId), soloProgressKey(taskId)],
+
+        event: "SOLO_TASK_STATUS_UPDATED",
+
+        entityType: "SOLO_TASK",
+
+        entityId: todo._id,
+
+        actorId: userId,
+      });
+    }
+
+    // ==========================================
     // STEP 11: Emit Notifications
     // ONLY Collaborative Task
     // ==========================================
@@ -1475,6 +1524,54 @@ export const deleteTask = async (req, res) => {
     });
 
     // ==========================================
+    // STEP 11: CACHE INVALIDATION
+    // ==========================================
+
+    const taskId = deletedTask._id.toString();
+
+    const isCollaborative =
+      Array.isArray(deletedTask.participants) &&
+      deletedTask.participants.length > 0;
+
+    if (isCollaborative) {
+      // ========================================
+      // COLLABORATIVE TASK CACHE INVALIDATION
+      // ========================================
+
+      await invalidateCacheSafely({
+        keys: [
+          groupTaskKey(taskId),
+          groupProgressKey(taskId),
+          // groupHistoryKey(taskId), if cached
+        ],
+
+        event: "GROUP_TASK_DELETED",
+
+        entityType: "GROUP_TASK",
+
+        entityId: deletedTask._id,
+
+        actorId: userId,
+      });
+    } else {
+      // ========================================
+      // PERSONAL TASK CACHE INVALIDATION
+      // ========================================
+
+      await invalidateCacheSafely({
+        keys: [soloTaskKey(taskId), soloProgressKey(taskId)],
+
+        event: "SOLO_TASK_DELETED",
+
+        entityType: "SOLO_TASK",
+
+        entityId: deletedTask._id,
+
+        actorId: userId,
+      });
+    }
+
+    // ==========================================
     // STEP 11: Emit Notifications
     //
     // Only collaborative tasks have notifications.
@@ -1594,6 +1691,17 @@ export const getTask = async (req, res) => {
         .json(new ApiResponse(400, null, "Invalid task ID", false));
     }
 
+    //setup redis cahing for this controller
+    const solo_redis_task = await getCache(soloTaskKey(id));
+    if (solo_redis_task) {
+      return new ApiResponse(
+        200,
+        { data: solo_redis_task },
+        "Data retreived successfully",
+        true
+      );
+    }
+
     //STEP:2 FIND TASK BY ID
     const task = await SingleTodo.findOne({
       _id: id,
@@ -1609,6 +1717,9 @@ export const getTask = async (req, res) => {
         .json(new ApiResponse(404, null, "Task not found", false));
     }
 
+    //set the data inside redis
+    await setCache(soloTaskKey, task, 500);
+
     //STEP:5 RETURN SUCCESS MESSAGE TO THE USER
     return res
       .status(200)
@@ -1621,12 +1732,28 @@ export const getTask = async (req, res) => {
 };
 export const getAllTasks = async (req, res) => {
   try {
+    //redis checks
+    const solo_redis_tasks = await getCache(soloTasksKey());
+    if (solo_redis_tasks) {
+      return new ApiResponse(
+        200,
+        { data: solo_redis_tasks },
+        "data retreived successfully",
+        true
+      );
+    }
     // STEP 1: Get all tasks of logged-in user
     const tasks = await SingleTodo.find({
       createdBy: req.user.userId,
       isArchived: false, // Ensure only non-archived tasks are fetched
       isDeleted: false,
     }).sort({ createdAt: -1 });
+
+    if (!tasks) {
+      return new ApiResponse(404, null, "Data not found", false);
+    }
+
+    await setCache(soloTasksKey, tasks, 500);
 
     // STEP 2: Return success
     return res
@@ -1875,6 +2002,8 @@ export const restoreArchiveTask = async (req, res) => {
         }
       }
     });
+
+
 
     // ==========================================
     // STEP 11: Emit Notifications
@@ -6125,3 +6254,56 @@ export const sortSingleTasks = async (req, res) => {
       .json(new ApiResponse(500, null, "Failed to sort single tasks", false));
   }
 };
+
+// ============================================================
+//  TODO:  SOLO TASKS ARCHIVED AND DELETED CONTROLLER FUNCTIONS
+// TODO: TO CHACHE DATA USE REDIS WITH THIER KEYS 
+// ============================================================
+
+export const getSoloArchivedTask = async (req,res) => {
+  try {
+    const {id} = req.userId;
+
+    //validate the the id
+    if(!mongoose.Types.ObjectId.isValid(id)){
+      return res
+        .status(403)
+        .json(new ApiResponse(403, null, "Id is not valid", false));
+    }
+    // check the data exist inside redis (cache hit)
+    const solo_archived_task = await getCache(soloArchiveKey);
+    if(solo_archived_task){
+      return res
+        .status(200)
+        .json(
+          new ApiResponse(
+            200,
+            { data: solo_archived_task },
+            "Data retreived successfully",
+            true
+          )
+        );
+    }
+
+    //if chache misss fetch the data from db and set it into redis cache
+    let soloArchivedTask = await SingleTodo.find({
+      isArchived:true
+    }).lean();
+
+    if(!soloArchivedTask){
+      return res
+        .status(404)
+        .json(new ApiResponse(404, null, "Data not found", false));
+    }
+
+    //set it into the cache
+    await setCache(soloArchiveKey,soloArchiveKey,500);
+
+    return res.status(200).json(new ApiResponse(200,{data:soloArchivedTask},"Data retrived successfully",true));
+  } catch (error) {
+    return res.status(500).json(new ApiResponse(500,null,error.message,false));
+  }
+}
+export const getSoloArchiedTasks = async (req,res) => {}
+export const getDeletedTask = async (req,res) => {}
+export const getDeletedTasks = async (req,res) => {}
