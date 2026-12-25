@@ -6415,7 +6415,28 @@ export const getDeletedTask = async (req, res) => {
   } catch (err) {
     return res
       .status(500)
-      .json(new ApiResponse(500, null, error.message, false));
+      .json(new ApiResponse(500, null, err.message, false));
   }
 };
-export const getDeletedTasks = async (req, res) => {};
+export const getDeletedTasks = async (req, res) => {
+  try{
+    // first get the data from redis 
+    let solo_tasks_data = await getCache(soloDeletedListKey());
+    if(solo_tasks_data){
+      console.log(green("Get the data from redis caching"));
+      return res.status(200).json(new ApiResponse(200, {data: solo_tasks_data}, "Data retreived successfully", true));
+    }
+
+    //get the data from the database
+    const solo_deleted_tasks = await SingleTodo.find({isArchived: false, isDeleted: true}).lean();
+    if(!solo_deleted_tasks){
+      return res.status(404).json(new ApiResponse(404, null, "Data not found", false));
+    }
+    //set inside redis
+    await setCache(soloDeletedListKey(), solo_deleted_tasks, 500);
+
+    return res.status(200).json(new ApiResponse(200, {data: solo_deleted_tasks}, "Data retreived successfully", true));
+  } catch(error){
+    return res.status(500).json(new ApiResponse(500, null, error.message, false));
+  }
+};
